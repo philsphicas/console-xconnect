@@ -14,7 +14,10 @@ import (
 	"github.com/philsphicas/console-xconnect/internal/cables"
 )
 
-// DialFunc connects to an endpoint.
+// DialFunc connects to an endpoint. It must return promptly once ctx is done,
+// which is how dial timeouts and shutdown are enforced. Closing the returned
+// connection must unblock any Read or Write in progress on it, as it does for
+// a net.Conn.
 type DialFunc func(ctx context.Context, e cables.Endpoint) (io.ReadWriteCloser, error)
 
 // Options tune the cross-connect. Zero values select the defaults.
