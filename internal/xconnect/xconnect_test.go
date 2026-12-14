@@ -80,6 +80,29 @@ func (s *standIn) accept() net.Conn {
 	}
 }
 
+// hold accepts connections in the background, never reading them, until the
+// test ends.
+func (s *standIn) hold() {
+	stop := make(chan struct{})
+	held := make(chan struct{})
+	go func() {
+		defer close(held)
+		var conns []net.Conn
+		for {
+			select {
+			case c := <-s.conns:
+				conns = append(conns, c)
+			case <-stop:
+				for _, c := range conns {
+					_ = c.Close()
+				}
+				return
+			}
+		}
+	}()
+	s.t.Cleanup(func() { close(stop); <-held })
+}
+
 func (s *standIn) expectNoConn(d time.Duration) {
 	s.t.Helper()
 	select {
@@ -326,24 +349,7 @@ func TestBacksOffFromABusyListener(t *testing.T) {
 	}
 
 	// Once Z stays up, the connection is announced.
-	stop := make(chan struct{})
-	held := make(chan struct{})
-	go func() {
-		defer close(held)
-		var conns []net.Conn
-		for {
-			select {
-			case c := <-a.conns:
-				conns = append(conns, c)
-			case <-stop:
-				for _, c := range conns {
-					_ = c.Close()
-				}
-				return
-			}
-		}
-	}()
-	t.Cleanup(func() { close(stop); <-held })
+	a.hold()
 	z.accept()
 	for end := time.Now().Add(wait); connected() < 2 && time.Now().Before(end); {
 		time.Sleep(10 * time.Millisecond)
@@ -464,5 +470,38 @@ func TestStalledEndDropsBytesAndStillSeesDisconnects(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("logs lack %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestRateLimitsDropsAcrossReconnects(t *testing.T) {
+	a, z := pair(t)
+	var logs syncBuffer
+	opts := testOpts
+	opts.BufferSize = 4096
+	opts.MaxBackoff = 100 * time.Millisecond
+	opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	start(t, a.endpoint(), z.endpoint(), opts)
+
+	// A never reads; Z overflows it on every connection, then hangs up.
+	a.hold()
+	count := 0
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case c := <-z.conns:
+			count++
+			_, _ = c.Write(make([]byte, 2<<20))
+			_ = c.Close()
+			continue
+		case <-deadline:
+		}
+		break
+	}
+
+	out := logs.String()
+	drops := strings.Count(out, `msg="dropping bytes: A is not keeping up"`)
+	disconnects := strings.Count(out, `msg="cable disconnected"`)
+	if count < 3 || drops != 1 || disconnects != 1 {
+		t.Errorf("%d overflowing connections logged %d drop warnings and %d disconnects, want 1 each:\n%s", count, drops, disconnects, out)
 	}
 }

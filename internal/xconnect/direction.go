@@ -14,6 +14,47 @@ const (
 	writeChunk = 32 * 1024
 )
 
+// dropReporter logs bytes dropped on their way to one end of a cable, at
+// most once per dropLogInterval across all of the cable's connections.
+type dropReporter struct {
+	log *slog.Logger
+	msg string
+
+	mu       sync.Mutex
+	unlogged int64
+	lastLog  time.Time
+}
+
+func newDropReporter(log *slog.Logger, dstName string) *dropReporter {
+	return &dropReporter{log: log, msg: "dropping bytes: " + dstName + " is not keeping up"}
+}
+
+// add records n dropped bytes and logs those not yet logged if the interval
+// has passed. add(0) just catches up.
+func (r *dropReporter) add(n int64) {
+	r.mu.Lock()
+	r.unlogged += n
+	var report int64
+	if now := time.Now(); r.unlogged > 0 && now.Sub(r.lastLog) >= dropLogInterval {
+		report, r.unlogged, r.lastLog = r.unlogged, 0, now
+	}
+	r.mu.Unlock()
+	if report > 0 {
+		r.log.Warn(r.msg, "bytes", report)
+	}
+}
+
+// flush logs any bytes not yet logged.
+func (r *dropReporter) flush() {
+	r.mu.Lock()
+	report := r.unlogged
+	r.unlogged, r.lastLog = 0, time.Now()
+	r.mu.Unlock()
+	if report > 0 {
+		r.log.Warn(r.msg, "bytes", report)
+	}
+}
+
 // direction carries bytes one way across a cable. A reader reads the source
 // continuously into a bounded queue and a writer drains the queue into the
 // destination, so a destination that stops reading never stops the source
@@ -23,7 +64,7 @@ type direction struct {
 	src, dst         io.ReadWriter
 	srcName, dstName string
 	limit            int
-	log              *slog.Logger
+	drops            *dropReporter
 
 	mu       sync.Mutex
 	ready    *sync.Cond
@@ -31,12 +72,10 @@ type direction struct {
 	inFlight int
 	stopped  bool
 	dropped  int64
-	unlogged int64
-	lastLog  time.Time
 }
 
-func newDirection(srcName string, src io.ReadWriter, dstName string, dst io.ReadWriter, limit int, log *slog.Logger) *direction {
-	d := &direction{src: src, dst: dst, srcName: srcName, dstName: dstName, limit: limit, log: log}
+func newDirection(srcName string, src io.ReadWriter, dstName string, dst io.ReadWriter, limit int, drops *dropReporter) *direction {
+	d := &direction{src: src, dst: dst, srcName: srcName, dstName: dstName, limit: limit, drops: drops}
 	d.ready = sync.NewCond(&d.mu)
 	return d
 }
@@ -60,21 +99,15 @@ func (d *direction) enqueue(p []byte) {
 	d.mu.Lock()
 	n := min(len(p), max(d.limit-len(d.queue)-d.inFlight, 0))
 	d.queue = append(d.queue, p[:n]...)
-	var report int64
-	if drop := int64(len(p) - n); drop > 0 {
-		d.dropped += drop
-		d.unlogged += drop
-		if now := time.Now(); now.Sub(d.lastLog) >= dropLogInterval {
-			report, d.unlogged, d.lastLog = d.unlogged, 0, now
-		}
-	}
+	drop := int64(len(p) - n)
+	d.dropped += drop
 	d.mu.Unlock()
 
 	if n > 0 {
 		d.ready.Signal()
 	}
-	if report > 0 {
-		d.log.Warn("dropping bytes: "+d.dstName+" is not keeping up", "bytes", report)
+	if drop > 0 {
+		d.drops.add(drop)
 	}
 }
 

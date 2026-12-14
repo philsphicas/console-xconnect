@@ -105,6 +105,7 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 	backoff := opts.MinBackoff
 	lastFailure := ""
 	flapping := false // the last connection didn't stay up
+	dropsToA, dropsToZ := newDropReporter(log, "A"), newDropReporter(log, "Z")
 
 	for ctx.Err() == nil {
 		up, end, err := connect(ctx, c, opts)
@@ -141,7 +142,7 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 				})
 			}
 			start := time.Now()
-			reason, drops := splice(ctx, up, opts, log)
+			reason, drops := splice(ctx, up, opts, dropsToA, dropsToZ)
 			if timer != nil {
 				timer.Stop()
 			}
@@ -159,13 +160,17 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 				backoff = opts.MinBackoff
 			case announced:
 				flapping = true
-			case len(drops) == 0:
+			default:
 				level = slog.LevelDebug
 			}
 			log.Log(ctx, level, "cable disconnected", append([]any{"reason", reason}, drops...)...)
 			if ctx.Err() != nil {
+				dropsToA.flush()
+				dropsToZ.flush()
 				return
 			}
+			dropsToA.add(0)
+			dropsToZ.add(0)
 		}
 
 		select {
@@ -205,9 +210,9 @@ func dial(ctx context.Context, e cables.Endpoint, opts Options) (io.ReadWriteClo
 // splice copies between the ends until either disconnects or ctx is done,
 // then closes both, discarding anything in flight. It returns why the
 // connection ended and log attributes counting any bytes dropped.
-func splice(ctx context.Context, e ends, opts Options, log *slog.Logger) (string, []any) {
-	toZ := newDirection("A", e.a, "Z", e.z, opts.BufferSize, log)
-	toA := newDirection("Z", e.z, "A", e.a, opts.BufferSize, log)
+func splice(ctx context.Context, e ends, opts Options, dropsToA, dropsToZ *dropReporter) (string, []any) {
+	toZ := newDirection("A", e.a, "Z", e.z, opts.BufferSize, dropsToZ)
+	toA := newDirection("Z", e.z, "A", e.a, opts.BufferSize, dropsToA)
 	done := make(chan string, 4)
 	for _, d := range []*direction{toZ, toA} {
 		go d.read(done)
