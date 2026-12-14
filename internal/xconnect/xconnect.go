@@ -26,6 +26,10 @@ type Options struct {
 	// doubles after each failed attempt or short-lived connection and returns
 	// to MinBackoff after a connection lasts at least MaxBackoff.
 	MinBackoff, MaxBackoff time.Duration
+	// BufferSize is how many bytes may wait to be written to each end. If an
+	// end stops reading, bytes beyond this are dropped rather than holding up
+	// the other end.
+	BufferSize int
 	// Dial connects to an endpoint. The default is Dial.
 	Dial DialFunc
 	// Logger receives connect, disconnect and failure events.
@@ -37,6 +41,7 @@ const (
 	DefaultDialTimeout = 5 * time.Second
 	DefaultMinBackoff  = 250 * time.Millisecond
 	DefaultMaxBackoff  = 5 * time.Second
+	DefaultBufferSize  = 1 << 20
 )
 
 func (o Options) withDefaults() Options {
@@ -51,6 +56,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxBackoff < o.MinBackoff {
 		o.MaxBackoff = o.MinBackoff
+	}
+	if o.BufferSize <= 0 {
+		o.BufferSize = DefaultBufferSize
 	}
 	if o.Dial == nil {
 		o.Dial = Dial
@@ -76,9 +84,11 @@ func Dial(ctx context.Context, e cables.Endpoint) (io.ReadWriteCloser, error) {
 // and returns.
 //
 // For each cable it connects Z first and then A, so that A (the console
-// server's port) only sees a connection when the whole cable is up. If either
-// end disconnects, or A can't be connected, both ends are closed, discarding
-// any data in flight, and the cable is retried after a backoff.
+// server's port) only sees a connection when the whole cable is up. Both ends
+// are read continuously; bytes an end isn't keeping up with are buffered up to
+// Options.BufferSize and dropped beyond that. If either end disconnects, or A
+// can't be connected, both ends are closed, discarding any data in flight, and
+// the cable is retried after a backoff.
 func Run(ctx context.Context, cs []cables.Cable, opts Options) {
 	opts = opts.withDefaults()
 	var wg sync.WaitGroup
@@ -109,7 +119,7 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 			lastFailure = ""
 			log.Info("cable connected")
 			start := time.Now()
-			reason := splice(ctx, up)
+			reason := splice(ctx, up, opts, log)
 			if ctx.Err() != nil {
 				log.Info("cable disconnected", "reason", "shutting down")
 				return
@@ -155,40 +165,39 @@ func dial(ctx context.Context, e cables.Endpoint, opts Options) (io.ReadWriteClo
 }
 
 // splice copies between the ends until either disconnects or ctx is done,
-// then closes both. It returns why the connection ended.
-func splice(ctx context.Context, e ends) string {
-	done := make(chan string, 2)
-	go func() { done <- pipe("A", e.a, "Z", e.z) }()
-	go func() { done <- pipe("Z", e.z, "A", e.a) }()
+// then closes both, discarding anything in flight. It returns why the
+// connection ended.
+func splice(ctx context.Context, e ends, opts Options, log *slog.Logger) string {
+	toZ := newDirection("A", e.a, "Z", e.z, opts.BufferSize, log)
+	toA := newDirection("Z", e.z, "A", e.a, opts.BufferSize, log)
+	done := make(chan string, 4)
+	for _, d := range []*direction{toZ, toA} {
+		go d.read(done)
+		go d.write(done)
+	}
 
+	pending := 4
 	var reason string
 	select {
 	case reason = <-done:
+		pending--
 	case <-ctx.Done():
 	}
 	_ = e.a.Close()
 	_ = e.z.Close()
-	if reason == "" {
+	toZ.stop()
+	toA.stop()
+	for ; pending > 0; pending-- {
 		<-done
 	}
-	<-done
-	return reason
-}
 
-// pipe copies from src to dst until either fails, and describes the failure.
-func pipe(srcName string, src io.Reader, dstName string, dst io.Writer) string {
-	buf := make([]byte, 32*1024)
-	for {
-		n, rerr := src.Read(buf)
-		if n > 0 {
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return describe(dstName, werr)
-			}
-		}
-		if rerr != nil {
-			return describe(srcName, rerr)
-		}
+	if n := toA.droppedBytes(); n > 0 {
+		reason += fmt.Sprintf("; %d bytes to A dropped", n)
 	}
+	if n := toZ.droppedBytes(); n > 0 {
+		reason += fmt.Sprintf("; %d bytes to Z dropped", n)
+	}
+	return reason
 }
 
 func describe(end string, err error) string {

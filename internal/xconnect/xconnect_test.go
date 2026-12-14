@@ -2,13 +2,16 @@ package xconnect
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -200,11 +203,18 @@ func TestReleasesZWhileAIsDown(t *testing.T) {
 		expectClosed(t, z.accept())
 	}
 
+	// Z connections from failed attempts may still be queued, so look for the
+	// one that is cabled to A.
 	a := listen(t, aPath)
 	ac := a.accept()
-	zc := z.accept()
-	write(t, zc, "up\n")
-	expectLine(t, ac, "up\n")
+	write(t, ac, "up\n")
+	for {
+		zc := z.accept()
+		_ = zc.SetReadDeadline(time.Now().Add(wait))
+		if line, _ := bufio.NewReader(zc).ReadString('\n'); line == "up\n" {
+			break
+		}
+	}
 }
 
 func TestBoundsTheGapBetweenZAndA(t *testing.T) {
@@ -259,8 +269,12 @@ func TestDiscardsDataAtDisconnect(t *testing.T) {
 			attempts++
 			if attempts == 1 {
 				// Fail A only after Z has sent something.
-				<-staleSent
-				return nil, errors.New("A is down")
+				select {
+				case <-staleSent:
+					return nil, errors.New("A is down")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 		}
 		return Dial(ctx, e)
@@ -354,5 +368,68 @@ func TestDialRejectsUnsupportedTypes(t *testing.T) {
 	_, err := Dial(context.Background(), cables.Endpoint{Type: "tcp", Address: "x:1"})
 	if err == nil || errors.Is(err, context.Canceled) {
 		t.Fatalf("Dial(tcp) = %v, want an unsupported-type error", err)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStalledEndDropsBytesAndStillSeesDisconnects(t *testing.T) {
+	a, z := pair(t)
+	var logs syncBuffer
+	opts := testOpts
+	opts.BufferSize = 4096
+	opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	start(t, a.endpoint(), z.endpoint(), opts)
+	zc, ac := z.accept(), a.accept()
+
+	// A never reads. Z can still send far more than A's socket buffers and
+	// the panel's buffer hold.
+	sent := make(chan error, 1)
+	go func() {
+		_, err := zc.Write(make([]byte, 8<<20))
+		sent <- err
+	}()
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(wait):
+		t.Fatal("Z was held up by A not reading")
+	}
+
+	// Z's disconnect is still noticed and A is unplugged.
+	_ = zc.Close()
+	expectClosed(t, ac)
+
+	deadline := time.Now().Add(wait)
+	for !strings.Contains(logs.String(), "cable disconnected") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := logs.String()
+	for _, want := range []string{
+		`msg="dropping bytes: A is not keeping up"`,
+		`msg="cable disconnected" `,
+		`bytes to A dropped`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("logs lack %q:\n%s", want, out)
+		}
 	}
 }

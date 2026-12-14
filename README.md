@@ -43,6 +43,10 @@ For each cable, console-xconnect:
 2. copies bytes both ways until either end disconnects;
 3. then closes both ends, discarding anything in flight, and tries again.
 
+Both ends are read continuously. If an end stops reading, up to 1 MiB waits for it; beyond
+that, bytes are dropped rather than holding up the other end, as on a serial line without
+flow control. Drops are logged.
+
 Connection attempts time out after 5 seconds, including connecting A while Z is held; if A
 can't be connected, Z is released. Retries back off from 250 ms to 5 s. Cables are
 independent: one end going away only affects its own cable.
