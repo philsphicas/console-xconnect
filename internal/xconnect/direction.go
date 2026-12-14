@@ -35,20 +35,21 @@ func newDropReporter(log *slog.Logger, dstName string) *dropReporter {
 // add records n dropped bytes. They are logged now if the interval has
 // passed since the last report, and otherwise when it does.
 func (r *dropReporter) add(n int64) {
+	// Reports are logged under the lock so that flush waits for them.
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.unlogged += n
-	var report int64
-	if r.unlogged > 0 {
-		if wait := r.interval - time.Since(r.lastLog); wait <= 0 {
-			report, r.unlogged, r.lastLog = r.unlogged, 0, time.Now()
-		} else if r.pending == nil {
+	if r.unlogged == 0 {
+		return
+	}
+	if wait := r.interval - time.Since(r.lastLog); wait > 0 {
+		if r.pending == nil {
 			r.pending = time.AfterFunc(wait, r.catchUp)
 		}
+		return
 	}
-	r.mu.Unlock()
-	if report > 0 {
-		r.log.Warn(r.msg, "bytes", report)
-	}
+	r.log.Warn(r.msg, "bytes", r.unlogged)
+	r.unlogged, r.lastLog = 0, time.Now()
 }
 
 func (r *dropReporter) catchUp() {
@@ -61,16 +62,15 @@ func (r *dropReporter) catchUp() {
 // flush logs any bytes not yet logged and cancels the pending report.
 func (r *dropReporter) flush() {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.pending != nil {
 		r.pending.Stop()
 		r.pending = nil
 	}
-	report := r.unlogged
-	r.unlogged, r.lastLog = 0, time.Now()
-	r.mu.Unlock()
-	if report > 0 {
-		r.log.Warn(r.msg, "bytes", report)
+	if r.unlogged > 0 {
+		r.log.Warn(r.msg, "bytes", r.unlogged)
 	}
+	r.unlogged, r.lastLog = 0, time.Now()
 }
 
 // direction carries bytes one way across a cable. A reader reads the source
