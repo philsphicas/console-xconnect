@@ -11,7 +11,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/console-xconnect .
 # The scratch image has no dynamic loader or libraries. Microsoft Go links a
 # binary dynamically if it uses crypto (systemcrypto), even without cgo.
-RUN if readelf -lW /out/console-xconnect | grep -q INTERP || readelf -dW /out/console-xconnect | grep -q NEEDED; then \
+RUN headers=$(readelf -lW /out/console-xconnect) && dynamic=$(readelf -dW /out/console-xconnect) && \
+    if printf '%s\n' "$headers" | grep -q INTERP || printf '%s\n' "$dynamic" | grep -q NEEDED; then \
         echo "console-xconnect is dynamically linked; the scratch image needs a static binary" >&2; \
         exit 1; \
     fi
