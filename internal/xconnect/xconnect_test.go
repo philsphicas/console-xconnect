@@ -1,0 +1,358 @@
+package xconnect
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/philsphicas/console-xconnect/internal/cables"
+)
+
+const wait = 5 * time.Second
+
+// standIn is a stand-in for a device or console server port: a Unix socket
+// listener that hands accepted connections to the test.
+type standIn struct {
+	t     *testing.T
+	path  string
+	ln    net.Listener
+	conns chan net.Conn
+}
+
+// socketDir returns a short temporary directory; t.TempDir paths can exceed
+// the Unix socket path limit.
+func socketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "xc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func listen(t *testing.T, path string) *standIn {
+	t.Helper()
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &standIn{t: t, path: path, ln: ln, conns: make(chan net.Conn, 100)}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.conns <- c
+		}
+	}()
+	t.Cleanup(s.close)
+	return s
+}
+
+func (s *standIn) close() { _ = s.ln.Close() }
+
+func (s *standIn) endpoint() cables.Endpoint {
+	return cables.Endpoint{Type: cables.Unix, Address: s.path}
+}
+
+func (s *standIn) accept() net.Conn {
+	s.t.Helper()
+	select {
+	case c := <-s.conns:
+		s.t.Cleanup(func() { _ = c.Close() })
+		return c
+	case <-time.After(wait):
+		s.t.Fatalf("%s: no connection", s.path)
+		return nil
+	}
+}
+
+func (s *standIn) expectNoConn(d time.Duration) {
+	s.t.Helper()
+	select {
+	case c := <-s.conns:
+		_ = c.Close()
+		s.t.Fatalf("%s: unexpected connection", s.path)
+	case <-time.After(d):
+	}
+}
+
+func expectClosed(t *testing.T, c net.Conn) {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(wait))
+	// A reset (the peer closed with data unread) counts as closed.
+	if _, err := io.ReadAll(c); errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("connection was not closed")
+	}
+}
+
+func expectLine(t *testing.T, c net.Conn, want string) {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(wait))
+	got, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading %q: got %q, %v", want, got, err)
+	}
+	if got != want {
+		t.Fatalf("read %q, want %q", got, want)
+	}
+}
+
+func write(t *testing.T, c net.Conn, s string) {
+	t.Helper()
+	if _, err := io.WriteString(c, s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var testOpts = Options{
+	DialTimeout: time.Second,
+	MinBackoff:  10 * time.Millisecond,
+	MaxBackoff:  50 * time.Millisecond,
+}
+
+// start runs one cable from a to z until the test ends.
+func start(t *testing.T, a, z cables.Endpoint, opts Options) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, []cables.Cable{{Line: 1, A: a, Z: z}}, opts)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func pair(t *testing.T) (a, z *standIn) {
+	dir := socketDir(t)
+	return listen(t, filepath.Join(dir, "a.sock")), listen(t, filepath.Join(dir, "z.sock"))
+}
+
+func TestCopiesBothWays(t *testing.T) {
+	a, z := pair(t)
+	start(t, a.endpoint(), z.endpoint(), testOpts)
+	zc, ac := z.accept(), a.accept()
+
+	write(t, ac, "from a\n")
+	expectLine(t, zc, "from a\n")
+	write(t, zc, "from z\n")
+	expectLine(t, ac, "from z\n")
+}
+
+func TestDialsZBeforeA(t *testing.T) {
+	a, z := pair(t)
+	var (
+		mu    sync.Mutex
+		order []string
+	)
+	opts := testOpts
+	opts.Dial = func(ctx context.Context, e cables.Endpoint) (io.ReadWriteCloser, error) {
+		mu.Lock()
+		order = append(order, e.Address)
+		mu.Unlock()
+		return Dial(ctx, e)
+	}
+	start(t, a.endpoint(), z.endpoint(), opts)
+	z.accept()
+	a.accept()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{z.path, a.path}; fmt.Sprint(order) != fmt.Sprint(want) {
+		t.Errorf("dial order %v, want %v", order, want)
+	}
+}
+
+func TestLeavesAAloneWhileZIsDown(t *testing.T) {
+	dir := socketDir(t)
+	a := listen(t, filepath.Join(dir, "a.sock"))
+	zPath := filepath.Join(dir, "z.sock")
+	start(t, a.endpoint(), cables.Endpoint{Type: cables.Unix, Address: zPath}, testOpts)
+
+	a.expectNoConn(200 * time.Millisecond)
+
+	z := listen(t, zPath)
+	z.accept()
+	a.accept()
+}
+
+func TestReleasesZWhileAIsDown(t *testing.T) {
+	dir := socketDir(t)
+	z := listen(t, filepath.Join(dir, "z.sock"))
+	aPath := filepath.Join(dir, "a.sock")
+	start(t, cables.Endpoint{Type: cables.Unix, Address: aPath}, z.endpoint(), testOpts)
+
+	// Z is connected, released when A fails, and retried.
+	for range 3 {
+		expectClosed(t, z.accept())
+	}
+
+	a := listen(t, aPath)
+	ac := a.accept()
+	zc := z.accept()
+	write(t, zc, "up\n")
+	expectLine(t, ac, "up\n")
+}
+
+func TestBoundsTheGapBetweenZAndA(t *testing.T) {
+	a, z := pair(t)
+	opts := testOpts
+	opts.DialTimeout = 100 * time.Millisecond
+	opts.Dial = func(ctx context.Context, e cables.Endpoint) (io.ReadWriteCloser, error) {
+		if e.Address == a.path {
+			<-ctx.Done() // A never answers.
+			return nil, ctx.Err()
+		}
+		return Dial(ctx, e)
+	}
+	start(t, a.endpoint(), z.endpoint(), opts)
+
+	zc := z.accept()
+	begin := time.Now()
+	expectClosed(t, zc)
+	if held := time.Since(begin); held > time.Second {
+		t.Errorf("Z held for %v while A was unreachable", held)
+	}
+}
+
+func TestDisconnectClosesBothAndReconnects(t *testing.T) {
+	for _, drop := range []string{"A", "Z"} {
+		t.Run(drop, func(t *testing.T) {
+			a, z := pair(t)
+			start(t, a.endpoint(), z.endpoint(), testOpts)
+			zc, ac := z.accept(), a.accept()
+
+			dropped, other := ac, zc
+			if drop == "Z" {
+				dropped, other = zc, ac
+			}
+			_ = dropped.Close()
+			expectClosed(t, other)
+
+			zc, ac = z.accept(), a.accept()
+			write(t, ac, "again\n")
+			expectLine(t, zc, "again\n")
+		})
+	}
+}
+
+func TestDiscardsDataAtDisconnect(t *testing.T) {
+	a, z := pair(t)
+	staleSent := make(chan struct{})
+	var attempts int
+	opts := testOpts
+	opts.Dial = func(ctx context.Context, e cables.Endpoint) (io.ReadWriteCloser, error) {
+		if e.Address == a.path {
+			attempts++
+			if attempts == 1 {
+				// Fail A only after Z has sent something.
+				<-staleSent
+				return nil, errors.New("A is down")
+			}
+		}
+		return Dial(ctx, e)
+	}
+	start(t, a.endpoint(), z.endpoint(), opts)
+
+	zc := z.accept()
+	write(t, zc, "stale\n")
+	close(staleSent)
+	expectClosed(t, zc)
+
+	ac := a.accept()
+	zc = z.accept()
+	write(t, zc, "fresh\n")
+	expectLine(t, ac, "fresh\n")
+}
+
+func TestBacksOffFromABusyListener(t *testing.T) {
+	a, z := pair(t)
+	opts := testOpts
+	opts.MaxBackoff = 100 * time.Millisecond
+	start(t, a.endpoint(), z.endpoint(), opts)
+
+	// Z admits a connection and immediately closes it, like a busy console.
+	count := 0
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case c := <-z.conns:
+			_ = c.Close()
+			count++
+			continue
+		case c := <-a.conns:
+			_ = c.Close()
+			continue
+		case <-deadline:
+		}
+		break
+	}
+	// 10ms doubling to 100ms allows about 13 attempts in a second.
+	if count < 2 || count > 20 {
+		t.Errorf("%d attempts in a second, want 2-20", count)
+	}
+}
+
+func TestStopClosesBoth(t *testing.T) {
+	a, z := pair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, []cables.Cable{{Line: 1, A: a.endpoint(), Z: z.endpoint()}}, testOpts)
+		close(done)
+	}()
+	zc, ac := z.accept(), a.accept()
+
+	cancel()
+	expectClosed(t, zc)
+	expectClosed(t, ac)
+	select {
+	case <-done:
+	case <-time.After(wait):
+		t.Fatal("Run did not return")
+	}
+}
+
+func TestRunsCablesIndependently(t *testing.T) {
+	a1, z1 := pair(t)
+	a2, z2 := pair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, []cables.Cable{
+			{Line: 1, A: a1.endpoint(), Z: z1.endpoint()},
+			{Line: 2, A: a2.endpoint(), Z: z2.endpoint()},
+		}, testOpts)
+		close(done)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+
+	z1c, a1c := z1.accept(), a1.accept()
+	z2c, a2c := z2.accept(), a2.accept()
+
+	_ = z1c.Close()
+	expectClosed(t, a1c)
+
+	write(t, z2c, "still up\n")
+	expectLine(t, a2c, "still up\n")
+}
+
+func TestDialRejectsUnsupportedTypes(t *testing.T) {
+	_, err := Dial(context.Background(), cables.Endpoint{Type: "tcp", Address: "x:1"})
+	if err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("Dial(tcp) = %v, want an unsupported-type error", err)
+	}
+}
