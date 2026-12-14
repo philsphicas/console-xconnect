@@ -326,11 +326,24 @@ func TestBacksOffFromABusyListener(t *testing.T) {
 	}
 
 	// Once Z stays up, the connection is announced.
+	stop := make(chan struct{})
+	held := make(chan struct{})
 	go func() {
-		for c := range a.conns {
-			t.Cleanup(func() { _ = c.Close() })
+		defer close(held)
+		var conns []net.Conn
+		for {
+			select {
+			case c := <-a.conns:
+				conns = append(conns, c)
+			case <-stop:
+				for _, c := range conns {
+					_ = c.Close()
+				}
+				return
+			}
 		}
 	}()
+	t.Cleanup(func() { close(stop); <-held })
 	z.accept()
 	for end := time.Now().Add(wait); connected() < 2 && time.Now().Before(end); {
 		time.Sleep(10 * time.Millisecond)

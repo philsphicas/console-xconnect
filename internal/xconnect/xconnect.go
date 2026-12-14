@@ -159,7 +159,7 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 				backoff = opts.MinBackoff
 			case announced:
 				flapping = true
-			default:
+			case len(drops) == 0:
 				level = slog.LevelDebug
 			}
 			log.Log(ctx, level, "cable disconnected", append([]any{"reason", reason}, drops...)...)
