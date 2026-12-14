@@ -58,7 +58,8 @@ failures, and connections that keep dropping straight away, are logged once rath
 every retry.
 
 The cable list is read once at startup. To recable, change `XC_CABLES` and restart
-console-xconnect; every cable is unplugged and replugged.
+console-xconnect (in containerlab, recreate the node; see below); every cable is unplugged
+and replugged.
 
 ## Running
 
@@ -69,6 +70,60 @@ XC_CABLES='og1/port01 ceos1/console' console-xconnect
 
 It logs connects, disconnects and failures to stderr and stops cleanly on SIGINT or
 SIGTERM. `console-xconnect -version` prints the version.
+
+## Container image
+
+`ghcr.io/philsphicas/console-xconnect` is a small `scratch` image for linux/amd64 and
+linux/arm64, published for each release tag (`vX.Y.Z`, also tagged `X.Y` and `latest`).
+It needs no network: bind the lab's consoles directory at `/consoles`.
+
+It runs as root so it can connect to any socket in the lab whatever its owner and mode. If
+your lab's sockets are connectable by another user, you can run it as that user instead
+(`user:` in containerlab, `--user` with docker).
+
+### containerlab
+
+Run it as a `linux` node next to the devices and console servers it cables:
+
+```yaml
+name: rack1
+topology:
+  nodes:
+    og1:
+      # a console server whose serial ports listen on /consoles/og1/portNN.sock
+    ceos1:
+      # a device whose console listens on /consoles/ceos1/console.sock
+    ceos2:
+      # another device, on /consoles/ceos2/console.sock
+
+    xc:
+      kind: linux
+      image: ghcr.io/philsphicas/console-xconnect:<version>
+      network-mode: none
+      restart-policy: "no"
+      binds:
+        - __clabDir__/consoles:/consoles
+      env:
+        XC_CABLES: |
+          og1/port01 ceos1/console
+          og1/port02 ceos2/console
+```
+
+containerlab checks that bind sources exist, so create the consoles directory before the
+first deploy (`__clabDir__` is `clab-<lab name>` next to the topology file by default):
+
+```sh
+mkdir -p clab-rack1/consoles
+containerlab deploy -t rack1.clab.yml
+```
+
+Each lab has its own `__clabDir__/consoles`, so labs with the same node names can run side
+by side. Follow the cabling with `docker logs clab-rack1-xc`.
+
+To recable, edit `XC_CABLES` and redeploy so containerlab recreates the `xc` node: a
+plain restart keeps the old environment. Recabling unplugs and replugs every cable on that
+panel; sessions already logged in on a device survive, so a moved cable can land in an
+existing session.
 
 ## License
 
