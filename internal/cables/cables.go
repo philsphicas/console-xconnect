@@ -44,7 +44,7 @@ func (c Cable) String() string {
 // Parse parses a cable list. Lines end in LF or CRLF; blank lines and lines
 // starting with # are ignored. Every other line has exactly two
 // whitespace-separated fields, A then Z. Each field is either node/name,
-// short for unix:/consoles/node/name.sock, or unix:PATH.
+// short for unix:/consoles/node/name.sock, or unix:PATH with an absolute PATH.
 //
 // After expansion, an endpoint may appear only once in the list and a cable
 // may not join an endpoint to itself. Parse reports every error it finds, each
@@ -111,7 +111,8 @@ func Parse(text string) ([]Cable, error) {
 	return cables, nil
 }
 
-// ParseEndpoint parses one endpoint: node/name or unix:PATH.
+// ParseEndpoint parses one endpoint: node/name or unix:PATH, where PATH is
+// absolute.
 func ParseEndpoint(s string) (Endpoint, error) {
 	e, err := parseEndpoint(s)
 	if err != nil {
@@ -150,6 +151,13 @@ func validSegment(s string) bool {
 func parseUnix(p string) (Endpoint, error) {
 	if p == "" {
 		return Endpoint{}, errors.New("missing socket path")
+	}
+	if strings.ContainsRune(p, 0) {
+		return Endpoint{}, errors.New("socket path contains a NUL byte")
+	}
+	// Relative paths would let two spellings name the same socket.
+	if !path.IsAbs(p) {
+		return Endpoint{}, errors.New("socket path must be absolute")
 	}
 	p = path.Clean(p)
 	if len(p) > MaxSocketPath {

@@ -24,9 +24,9 @@ func TestParse(t *testing.T) {
 		},
 		{
 			name: "full forms, CRLF, comments, blanks and tabs",
-			text: "# cables\r\n\r\n  # indented comment\r\n\tunix:/run/a.sock \t unix:rel/b.sock\r\n",
+			text: "# cables\r\n\r\n  # indented comment\r\n\tunix:/run/a.sock \t unix:/run/b.sock\r\n",
 			want: []Cable{
-				{Line: 4, A: unix("/run/a.sock"), Z: unix("rel/b.sock")},
+				{Line: 4, A: unix("/run/a.sock"), Z: unix("/run/b.sock")},
 			},
 		},
 		{
@@ -101,6 +101,14 @@ func TestParseErrors(t *testing.T) {
 				`line 2: A: "exec:cli": endpoint type "exec" is not supported yet`,
 				`line 3: Z: "ftp:x": unknown endpoint type "ftp"`,
 				`line 4: A: "unix:": missing socket path`,
+			},
+		},
+		{
+			name: "unusable unix paths",
+			text: "unix:a.sock unix:/tmp/a.sock\nunix:/tmp/b\x00c unix:/tmp/b\n",
+			want: []string{
+				`line 1: A: "unix:a.sock": socket path must be absolute`,
+				`line 2: A: "unix:/tmp/b\x00c": socket path contains a NUL byte`,
 			},
 		},
 		{
