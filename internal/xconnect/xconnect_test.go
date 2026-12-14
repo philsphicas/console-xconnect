@@ -541,3 +541,40 @@ func TestLogsEachDialFailureOnce(t *testing.T) {
 		t.Errorf("%d alternating failures logged %d times, want 2:\n%s", attempts, n, logs.String())
 	}
 }
+
+func TestStableConnectionResetsBackoff(t *testing.T) {
+	dir := socketDir(t)
+	a := listen(t, filepath.Join(dir, "a.sock"))
+	zPath := filepath.Join(dir, "z.sock")
+	var logs syncBuffer
+	opts := testOpts
+	opts.MaxBackoff = 500 * time.Millisecond
+	opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	start(t, a.endpoint(), cables.Endpoint{Type: cables.Unix, Address: zPath}, opts)
+	a.hold()
+
+	// Failed attempts back off to the maximum.
+	time.Sleep(time.Second)
+	z := listen(t, zPath)
+	zc := z.accept()
+
+	// A connection that stays up resets the backoff, so a drop is redialled
+	// well within the maximum.
+	time.Sleep(opts.MaxBackoff + 100*time.Millisecond)
+	_ = zc.Close()
+	dropped := time.Now()
+	z.accept()
+	if d := time.Since(dropped); d >= opts.MaxBackoff/2 {
+		t.Errorf("redialled after %v; want the backoff reset to %v", d, opts.MinBackoff)
+	}
+
+	// Both connections and the disconnect between them are logged at Info.
+	connects := func() int { return strings.Count(logs.String(), `level=INFO msg="cable connected"`) }
+	for end := time.Now().Add(wait); connects() < 2 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := logs.String()
+	if c, d := connects(), strings.Count(out, `level=INFO msg="cable disconnected"`); c != 2 || d != 1 {
+		t.Errorf("logged %d connects and %d disconnects at Info, want 2 and 1:\n%s", c, d, out)
+	}
+}
