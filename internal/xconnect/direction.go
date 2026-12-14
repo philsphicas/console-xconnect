@@ -15,28 +15,35 @@ const (
 )
 
 // dropReporter logs bytes dropped on their way to one end of a cable, at
-// most once per dropLogInterval across all of the cable's connections.
+// most once per interval across all of the cable's connections. Drops that
+// arrive within the interval are logged when it ends.
 type dropReporter struct {
-	log *slog.Logger
-	msg string
+	log      *slog.Logger
+	msg      string
+	interval time.Duration
 
 	mu       sync.Mutex
 	unlogged int64
 	lastLog  time.Time
+	pending  *time.Timer
 }
 
 func newDropReporter(log *slog.Logger, dstName string) *dropReporter {
-	return &dropReporter{log: log, msg: "dropping bytes: " + dstName + " is not keeping up"}
+	return &dropReporter{log: log, msg: "dropping bytes: " + dstName + " is not keeping up", interval: dropLogInterval}
 }
 
-// add records n dropped bytes and logs those not yet logged if the interval
-// has passed. add(0) just catches up.
+// add records n dropped bytes. They are logged now if the interval has
+// passed since the last report, and otherwise when it does.
 func (r *dropReporter) add(n int64) {
 	r.mu.Lock()
 	r.unlogged += n
 	var report int64
-	if now := time.Now(); r.unlogged > 0 && now.Sub(r.lastLog) >= dropLogInterval {
-		report, r.unlogged, r.lastLog = r.unlogged, 0, now
+	if r.unlogged > 0 {
+		if wait := r.interval - time.Since(r.lastLog); wait <= 0 {
+			report, r.unlogged, r.lastLog = r.unlogged, 0, time.Now()
+		} else if r.pending == nil {
+			r.pending = time.AfterFunc(wait, r.catchUp)
+		}
 	}
 	r.mu.Unlock()
 	if report > 0 {
@@ -44,9 +51,20 @@ func (r *dropReporter) add(n int64) {
 	}
 }
 
-// flush logs any bytes not yet logged.
+func (r *dropReporter) catchUp() {
+	r.mu.Lock()
+	r.pending = nil
+	r.mu.Unlock()
+	r.add(0)
+}
+
+// flush logs any bytes not yet logged and cancels the pending report.
 func (r *dropReporter) flush() {
 	r.mu.Lock()
+	if r.pending != nil {
+		r.pending.Stop()
+		r.pending = nil
+	}
 	report := r.unlogged
 	r.unlogged, r.lastLog = 0, time.Now()
 	r.mu.Unlock()

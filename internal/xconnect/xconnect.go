@@ -169,8 +169,6 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 			if ctx.Err() != nil {
 				return
 			}
-			dropsToA.add(0)
-			dropsToZ.add(0)
 		}
 
 		select {
