@@ -136,6 +136,7 @@ func expectLine(t *testing.T, c net.Conn, want string) {
 
 func write(t *testing.T, c net.Conn, s string) {
 	t.Helper()
+	_ = c.SetWriteDeadline(time.Now().Add(wait))
 	if _, err := io.WriteString(c, s); err != nil {
 		t.Fatal(err)
 	}
@@ -156,10 +157,18 @@ func start(t *testing.T, a, z cables.Endpoint, opts Options) {
 		Run(ctx, []cables.Cable{{Line: 1, A: a, Z: z}}, opts)
 		close(done)
 	}()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
+	t.Cleanup(func() { stopRun(t, cancel, done) })
+}
+
+// stopRun cancels Run and waits, boundedly, for it to return.
+func stopRun(t *testing.T, cancel context.CancelFunc, done <-chan struct{}) {
+	t.Helper()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(wait):
+		t.Error("Run did not return")
+	}
 }
 
 func pair(t *testing.T) (a, z *standIn) {
@@ -391,7 +400,7 @@ func TestRunsCablesIndependently(t *testing.T) {
 		}, testOpts)
 		close(done)
 	}()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() { stopRun(t, cancel, done) })
 
 	z1c, a1c := z1.accept(), a1.accept()
 	z2c, a2c := z2.accept(), a2.accept()
@@ -441,6 +450,7 @@ func TestStalledEndDropsBytesAndStillSeesDisconnects(t *testing.T) {
 	// the panel's buffer hold.
 	sent := make(chan error, 1)
 	go func() {
+		_ = zc.SetWriteDeadline(time.Now().Add(wait))
 		_, err := zc.Write(make([]byte, 8<<20))
 		sent <- err
 	}()
@@ -490,7 +500,10 @@ func TestRateLimitsDropsAcrossReconnects(t *testing.T) {
 		select {
 		case c := <-z.conns:
 			count++
-			_, _ = c.Write(make([]byte, 2<<20))
+			_ = c.SetWriteDeadline(time.Now().Add(wait))
+			if _, err := c.Write(make([]byte, 2<<20)); err != nil {
+				t.Fatalf("Z was held up by A not reading: %v", err)
+			}
 			_ = c.Close()
 			continue
 		case <-deadline:
@@ -503,5 +516,28 @@ func TestRateLimitsDropsAcrossReconnects(t *testing.T) {
 	disconnects := strings.Count(out, `msg="cable disconnected"`)
 	if count < 3 || drops != 1 || disconnects != 1 {
 		t.Errorf("%d overflowing connections logged %d drop warnings and %d disconnects, want 1 each:\n%s", count, drops, disconnects, out)
+	}
+}
+
+func TestLogsEachDialFailureOnce(t *testing.T) {
+	var logs syncBuffer
+	var attempts int
+	opts := testOpts
+	opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	opts.Dial = func(context.Context, cables.Endpoint) (io.ReadWriteCloser, error) {
+		attempts++
+		return nil, fmt.Errorf("failure %d", attempts%2)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, []cables.Cable{{Line: 1, A: cables.Endpoint{Type: cables.Unix, Address: "/a"}, Z: cables.Endpoint{Type: cables.Unix, Address: "/z"}}}, opts)
+		close(done)
+	}()
+	time.Sleep(500 * time.Millisecond)
+	stopRun(t, cancel, done)
+
+	if n := strings.Count(logs.String(), `msg="cable down"`); attempts < 4 || n != 2 {
+		t.Errorf("%d alternating failures logged %d times, want 2:\n%s", attempts, n, logs.String())
 	}
 }

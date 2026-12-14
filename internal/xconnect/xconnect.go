@@ -103,8 +103,8 @@ func Run(ctx context.Context, cs []cables.Cable, opts Options) {
 func runCable(ctx context.Context, c cables.Cable, opts Options) {
 	log := opts.Logger.With("line", c.Line, "a", c.A.String(), "z", c.Z.String())
 	backoff := opts.MinBackoff
-	lastFailure := ""
-	flapping := false // the last connection didn't stay up
+	failures := map[string]bool{} // logged since the cable was last up
+	flapping := false             // the last connection didn't stay up
 	dropsToA, dropsToZ := newDropReporter(log, "A"), newDropReporter(log, "Z")
 	defer dropsToA.flush()
 	defer dropsToZ.flush()
@@ -115,10 +115,10 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 			if ctx.Err() != nil {
 				return
 			}
-			// Log a failure once, not on every retry.
-			if msg := end + ": " + err.Error(); msg != lastFailure {
+			// Log each distinct failure once, not on every retry.
+			if msg := end + ": " + err.Error(); !failures[msg] {
 				log.Warn("cable down", "end", end, "err", err)
-				lastFailure = msg
+				failures[msg] = true
 			}
 		} else {
 			// While connections keep dropping straight away (say, a listener
@@ -130,7 +130,7 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 				timer     *time.Timer
 			)
 			if announced {
-				lastFailure = ""
+				clear(failures)
 				log.Info("cable connected")
 			} else {
 				log.Debug("cable connected")
@@ -158,7 +158,7 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 				reason = "shutting down"
 			case time.Since(start) >= opts.MaxBackoff:
 				flapping = false
-				lastFailure = ""
+				clear(failures)
 				backoff = opts.MinBackoff
 			case announced:
 				flapping = true
