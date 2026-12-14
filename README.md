@@ -74,8 +74,9 @@ SIGTERM. `console-xconnect -version` prints the version.
 ## Container image
 
 `ghcr.io/philsphicas/console-xconnect` is a small `scratch` image for linux/amd64 and
-linux/arm64, published for each release tag (`vX.Y.Z`, also tagged `X.Y` and `latest`).
-It needs no network: bind the lab's consoles directory at `/consoles`.
+linux/arm64, holding a static binary built with Microsoft Go. It's published for each
+release tag (`vX.Y.Z`, also tagged `X.Y` and `latest`). It needs no network: bind the
+lab's consoles directory at `/consoles`.
 
 It runs as root so it can connect to any socket in the lab whatever its owner and mode. If
 your lab's sockets are connectable by another user, you can run it as that user instead

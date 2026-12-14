@@ -19,6 +19,17 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  test-microsoft-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test with the Dockerfile's Microsoft Go image
+        run: |
+          image=$(awk '/^FROM .* AS build$/ { print $3 }' Dockerfile)
+          test -n "$image"
+          docker run --rm -v "$PWD:/src" -w /src "$image" \
+            sh -c 'go version && go vet ./... && go test -race ./...'
+
   lint:
     runs-on: ubuntu-latest
     steps:
