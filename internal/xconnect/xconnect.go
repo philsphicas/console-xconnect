@@ -106,6 +106,8 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 	lastFailure := ""
 	flapping := false // the last connection didn't stay up
 	dropsToA, dropsToZ := newDropReporter(log, "A"), newDropReporter(log, "Z")
+	defer dropsToA.flush()
+	defer dropsToZ.flush()
 
 	for ctx.Err() == nil {
 		up, end, err := connect(ctx, c, opts)
@@ -165,8 +167,6 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 			}
 			log.Log(ctx, level, "cable disconnected", append([]any{"reason", reason}, drops...)...)
 			if ctx.Err() != nil {
-				dropsToA.flush()
-				dropsToZ.flush()
 				return
 			}
 			dropsToA.add(0)
