@@ -120,34 +120,51 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 		} else {
 			// While connections keep dropping straight away (say, a listener
 			// that admits and closes them), only announce one that stays up.
-			var announce *time.Timer
-			if !flapping {
+			var (
+				mu        sync.Mutex
+				announced = !flapping
+				over      bool
+				timer     *time.Timer
+			)
+			if announced {
 				lastFailure = ""
 				log.Info("cable connected")
 			} else {
 				log.Debug("cable connected")
-				announce = time.AfterFunc(opts.MaxBackoff, func() { log.Info("cable connected") })
+				timer = time.AfterFunc(opts.MaxBackoff, func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if !over {
+						announced = true
+						log.Info("cable connected")
+					}
+				})
 			}
 			start := time.Now()
-			reason := splice(ctx, up, opts, log)
-			announced := announce == nil || !announce.Stop()
-			if ctx.Err() != nil {
-				if announced {
-					log.Info("cable disconnected", "reason", "shutting down")
-				}
-				return
+			reason, drops := splice(ctx, up, opts, log)
+			if timer != nil {
+				timer.Stop()
 			}
+			mu.Lock()
+			over = true
+			mu.Unlock()
+
+			level := slog.LevelInfo
 			switch {
+			case ctx.Err() != nil:
+				reason = "shutting down"
 			case time.Since(start) >= opts.MaxBackoff:
 				flapping = false
 				lastFailure = ""
 				backoff = opts.MinBackoff
-				log.Info("cable disconnected", "reason", reason)
 			case announced:
 				flapping = true
-				log.Info("cable disconnected", "reason", reason)
 			default:
-				log.Debug("cable disconnected", "reason", reason)
+				level = slog.LevelDebug
+			}
+			log.Log(ctx, level, "cable disconnected", append([]any{"reason", reason}, drops...)...)
+			if ctx.Err() != nil {
+				return
 			}
 		}
 
@@ -187,8 +204,8 @@ func dial(ctx context.Context, e cables.Endpoint, opts Options) (io.ReadWriteClo
 
 // splice copies between the ends until either disconnects or ctx is done,
 // then closes both, discarding anything in flight. It returns why the
-// connection ended.
-func splice(ctx context.Context, e ends, opts Options, log *slog.Logger) string {
+// connection ended and log attributes counting any bytes dropped.
+func splice(ctx context.Context, e ends, opts Options, log *slog.Logger) (string, []any) {
 	toZ := newDirection("A", e.a, "Z", e.z, opts.BufferSize, log)
 	toA := newDirection("Z", e.z, "A", e.a, opts.BufferSize, log)
 	done := make(chan string, 4)
@@ -212,13 +229,14 @@ func splice(ctx context.Context, e ends, opts Options, log *slog.Logger) string 
 		<-done
 	}
 
+	var drops []any
 	if n := toA.droppedBytes(); n > 0 {
-		reason += fmt.Sprintf("; %d bytes to A dropped", n)
+		drops = append(drops, "dropped_to_a", n)
 	}
 	if n := toZ.droppedBytes(); n > 0 {
-		reason += fmt.Sprintf("; %d bytes to Z dropped", n)
+		drops = append(drops, "dropped_to_z", n)
 	}
-	return reason
+	return reason, drops
 }
 
 func describe(end string, err error) string {

@@ -7,8 +7,12 @@ import (
 	"time"
 )
 
-// dropLogInterval limits how often dropped bytes are logged.
-const dropLogInterval = 10 * time.Second
+const (
+	// dropLogInterval limits how often dropped bytes are logged.
+	dropLogInterval = 10 * time.Second
+	// writeChunk is the most written to an end at once.
+	writeChunk = 32 * 1024
+)
 
 // direction carries bytes one way across a cable. A reader reads the source
 // continuously into a bounded queue and a writer drains the queue into the
@@ -39,7 +43,7 @@ func newDirection(srcName string, src io.ReadWriter, dstName string, dst io.Read
 
 // read reads the source until it fails, then reports why.
 func (d *direction) read(done chan<- string) {
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, writeChunk)
 	for {
 		n, err := d.src.Read(buf)
 		if n > 0 {
@@ -92,14 +96,17 @@ func (d *direction) write(done chan<- string) {
 		d.inFlight = len(out)
 		d.mu.Unlock()
 
-		_, err := d.dst.Write(out)
-
-		d.mu.Lock()
-		d.inFlight = 0
-		d.mu.Unlock()
-		if err != nil {
-			done <- describe(d.dstName, err)
-			return
+		// Write in chunks, freeing buffer space as each one is written.
+		for p := out; len(p) > 0; {
+			n, err := d.dst.Write(p[:min(len(p), writeChunk)])
+			p = p[n:]
+			d.mu.Lock()
+			d.inFlight -= n
+			d.mu.Unlock()
+			if err != nil {
+				done <- describe(d.dstName, err)
+				return
+			}
 		}
 	}
 }

@@ -446,7 +446,7 @@ func TestStalledEndDropsBytesAndStillSeesDisconnects(t *testing.T) {
 	for _, want := range []string{
 		`msg="dropping bytes: A is not keeping up"`,
 		`msg="cable disconnected" `,
-		`bytes to A dropped`,
+		`dropped_to_a=`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("logs lack %q:\n%s", want, out)
