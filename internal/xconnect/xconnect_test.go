@@ -578,3 +578,22 @@ func TestStableConnectionResetsBackoff(t *testing.T) {
 		t.Errorf("logged %d connects and %d disconnects at Info, want 2 and 1:\n%s", c, d, out)
 	}
 }
+
+func TestDiscardsQueuedDataWhenAConnectionDrops(t *testing.T) {
+	a, z := pair(t)
+	start(t, a.endpoint(), z.endpoint(), testOpts)
+	zc, ac := z.accept(), a.accept()
+
+	// A isn't reading, so Z's output backs up in the panel.
+	_ = zc.SetWriteDeadline(time.Now().Add(wait))
+	if _, err := zc.Write(bytes.Repeat([]byte("stale\n"), 1<<18)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A drops; none of the backlog reaches the next connection.
+	_ = ac.Close()
+	expectClosed(t, zc)
+	zc, ac = z.accept(), a.accept()
+	write(t, zc, "fresh\n")
+	expectLine(t, ac, "fresh\n")
+}
