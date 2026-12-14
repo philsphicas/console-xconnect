@@ -294,8 +294,10 @@ func TestDiscardsDataAtDisconnect(t *testing.T) {
 
 func TestBacksOffFromABusyListener(t *testing.T) {
 	a, z := pair(t)
+	var logs syncBuffer
 	opts := testOpts
 	opts.MaxBackoff = 100 * time.Millisecond
+	opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	start(t, a.endpoint(), z.endpoint(), opts)
 
 	// Z admits a connection and immediately closes it, like a busy console.
@@ -317,6 +319,24 @@ func TestBacksOffFromABusyListener(t *testing.T) {
 	// 10ms doubling to 100ms allows about 13 attempts in a second.
 	if count < 2 || count > 20 {
 		t.Errorf("%d attempts in a second, want 2-20", count)
+	}
+	connected := func() int { return strings.Count(logs.String(), `msg="cable connected"`) }
+	if n := strings.Count(logs.String(), `msg="cable disconnected"`); connected() != 1 || n != 1 {
+		t.Errorf("%d attempts logged %d connects and %d disconnects, want 1 each:\n%s", count, connected(), n, logs.String())
+	}
+
+	// Once Z stays up, the connection is announced.
+	go func() {
+		for c := range a.conns {
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+	z.accept()
+	for end := time.Now().Add(wait); connected() < 2 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if connected() != 2 {
+		t.Errorf("a connection that stayed up was not announced:\n%s", logs.String())
 	}
 }
 

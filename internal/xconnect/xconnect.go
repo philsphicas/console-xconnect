@@ -24,7 +24,8 @@ type Options struct {
 	DialTimeout time.Duration
 	// MinBackoff and MaxBackoff bound the wait between attempts. The wait
 	// doubles after each failed attempt or short-lived connection and returns
-	// to MinBackoff after a connection lasts at least MaxBackoff.
+	// to MinBackoff after a connection lasts at least MaxBackoff. Repeated
+	// short-lived connections are logged once, until one lasts that long.
 	MinBackoff, MaxBackoff time.Duration
 	// BufferSize is how many bytes may wait to be written to each end. If an
 	// end stops reading, bytes beyond this are dropped rather than holding up
@@ -103,6 +104,7 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 	log := opts.Logger.With("line", c.Line, "a", c.A.String(), "z", c.Z.String())
 	backoff := opts.MinBackoff
 	lastFailure := ""
+	flapping := false // the last connection didn't stay up
 
 	for ctx.Err() == nil {
 		up, end, err := connect(ctx, c, opts)
@@ -116,17 +118,36 @@ func runCable(ctx context.Context, c cables.Cable, opts Options) {
 				lastFailure = msg
 			}
 		} else {
-			lastFailure = ""
-			log.Info("cable connected")
+			// While connections keep dropping straight away (say, a listener
+			// that admits and closes them), only announce one that stays up.
+			var announce *time.Timer
+			if !flapping {
+				lastFailure = ""
+				log.Info("cable connected")
+			} else {
+				log.Debug("cable connected")
+				announce = time.AfterFunc(opts.MaxBackoff, func() { log.Info("cable connected") })
+			}
 			start := time.Now()
 			reason := splice(ctx, up, opts, log)
+			announced := announce == nil || !announce.Stop()
 			if ctx.Err() != nil {
-				log.Info("cable disconnected", "reason", "shutting down")
+				if announced {
+					log.Info("cable disconnected", "reason", "shutting down")
+				}
 				return
 			}
-			log.Info("cable disconnected", "reason", reason)
-			if time.Since(start) >= opts.MaxBackoff {
+			switch {
+			case time.Since(start) >= opts.MaxBackoff:
+				flapping = false
+				lastFailure = ""
 				backoff = opts.MinBackoff
+				log.Info("cable disconnected", "reason", reason)
+			case announced:
+				flapping = true
+				log.Info("cable disconnected", "reason", reason)
+			default:
+				log.Debug("cable disconnected", "reason", reason)
 			}
 		}
 

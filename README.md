@@ -53,7 +53,9 @@ independent: one end going away only affects its own cable.
 
 console-xconnect never creates or removes sockets. The listener on each socket decides
 whether to admit a connection (for example, a console that already has a client); a
-listener that closes the connection straight away is retried with backoff.
+listener that closes the connection straight away is retried with backoff. Repeated
+failures, and connections that keep dropping straight away, are logged once rather than on
+every retry.
 
 The cable list is read once at startup. To recable, change `XC_CABLES` and restart
 console-xconnect; every cable is unplugged and replugged.
