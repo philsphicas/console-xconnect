@@ -78,6 +78,10 @@ linux/arm64, holding a static binary built with Microsoft Go. It's published for
 release tag (`vX.Y.Z`, also tagged `X.Y` and `latest`). It needs no network: bind the
 lab's consoles directory at `/consoles`.
 
+To build with a different Go toolchain, run `docker build --build-arg GO_IMAGE="$image" .`
+with `image` set to the builder image reference. The default is pinned by digest in
+the Dockerfile. The builder needs `go` and `readelf` to build and check the static binary.
+
 It runs as root so it can connect to any socket in the lab whatever its owner and mode. If
 your lab's sockets are connectable by another user, you can run it as that user instead
 (`user:` in containerlab, `--user` with docker).
