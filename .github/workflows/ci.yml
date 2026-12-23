@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Test with the Dockerfile's Microsoft Go image
         run: |
-          image=$(awk '/^FROM .* AS build$/ { print $3 }' Dockerfile)
+          image=$(sed -n 's/^ARG GO_IMAGE=//p' Dockerfile)
           test -n "$image"
           docker run --rm -v "$PWD:/src" -w /src "$image" \
             sh -c 'go version && go vet ./... && go test -race ./...'
